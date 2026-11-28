@@ -72,7 +72,39 @@ def register(app, ctx):
             "bbox": json.loads(v["bbox"]) if v["bbox"] else None, "area_px": v["area_px"],
             "roi": json.loads(v["roi"]) if v["roi"] else None,
             "warnings": json.loads(v["warnings"]) if v["warnings"] else [],
+            "shot_at": v.get("shot_at"),
         }
+
+    # ------------------------------------------------------------ 측정 날짜
+    def photo_time(views):
+        """사진 촬영 시각(EXIF)으로 정한 측정 날짜: 0°(정면) 사진 시각, 없으면 가장 이른 사진 시각."""
+        v0 = next((v for v in views if v["kind"] == "side" and v["angle"] == 0 and v.get("shot_at")), None)
+        if v0:
+            return v0["shot_at"]
+        times = sorted(v["shot_at"] for v in views if v.get("shot_at"))
+        return times[0] if times else None
+
+    def set_scan_time(scan, taken_at, source):
+        """측정 날짜를 바꾸고, 0° 사진으로 만든 일반 기록(과 거기 붙은 환경·상태 기록)의 날짜도 맞춰요."""
+        conn().execute("UPDATE scans SET taken_at = ?, time_source = ? WHERE id = ?", (taken_at, source, scan["id"]))
+        mid = scan["measurement_id"]
+        if mid is not None and taken_at != scan["taken_at"]:
+            conn().execute("UPDATE measurements SET taken_at = ? WHERE id = ?", (taken_at, mid))
+            conn().execute("UPDATE env_logs SET at = ? WHERE measurement_id = ?", (taken_at, mid))
+            conn().execute("UPDATE observations SET at = ? WHERE measurement_id = ?", (taken_at, mid))
+
+    def sync_photo_time(sid):
+        """직접 정한 날짜가 아니면, 올린 사진의 촬영 시각을 측정 날짜로 써요."""
+        scan = get_scan(sid)
+        if scan.get("time_source") == "manual":
+            return
+        t = photo_time(load_views(sid))
+        if t:
+            if t != scan["taken_at"] or scan.get("time_source") != "photo":
+                set_scan_time(scan, t, "photo")
+        elif scan.get("time_source") == "photo":
+            # 촬영 시각이 있던 사진을 빼거나 바로 찍은 사진으로 바꿨으면 지금 시각으로
+            set_scan_time(scan, ctx.now_iso(), None)
 
     def scan_json(scan):
         plant = ctx.get_plant(scan["plant_id"])
@@ -85,6 +117,7 @@ def register(app, ctx):
         detail = json.loads(scan["detail"]) if scan["detail"] else {}
         data = {
             "id": scan["id"], "plant_id": scan["plant_id"], "taken_at": scan["taken_at"], "status": scan["status"],
+            "time_source": scan.get("time_source"), "photo_taken_at": photo_time(views),
             "note": scan["note"], "measurement_id": scan["measurement_id"],
             "plant": {"id": plant["id"], "name": plant["name"], "species": plant["species"],
                       "unit": "cm" if plant["cm_per_px"] else "px"},
@@ -157,9 +190,10 @@ def register(app, ctx):
         for old in conn().execute("SELECT id FROM scans WHERE plant_id = ? AND status = 'draft'", (pid,)).fetchall():
             delete_scan_files(old["id"])
             conn().execute("DELETE FROM scans WHERE id = ?", (old["id"],))
-        taken_at = ctx.parse_dt(body.get("taken_at")) or ctx.now_iso()
-        cur = conn().execute("INSERT INTO scans(plant_id, taken_at, status, created_at) VALUES(?, ?, 'draft', ?)",
-                             (plant["id"], taken_at, ctx.now_iso()))
+        given = ctx.parse_dt(body.get("taken_at"))  # 날짜를 정해서 만들면 사진 촬영 시각으로 바꾸지 않아요
+        cur = conn().execute(
+            "INSERT INTO scans(plant_id, taken_at, status, time_source, created_at) VALUES(?, ?, 'draft', ?, ?)",
+            (plant["id"], given or ctx.now_iso(), "manual" if given else None, ctx.now_iso()))
         conn().commit()
         return jsonify(scan_json(get_scan(cur.lastrowid))), 201
 
@@ -185,6 +219,7 @@ def register(app, ctx):
         except ValueError as exc:
             raise ApiError(str(exc)) from exc
         roi = parse_roi(request.form.get("roi"))
+        shot_at = ctx.parse_dt(request.form.get("taken_at"))  # 사진의 촬영 시각 (EXIF, 미리 찍어 둔 사진)
         try:
             res = analyze(plant, image, kind, angle, roi)
         except PlantNotFoundError as exc:
@@ -200,12 +235,13 @@ def register(app, ctx):
         m = res.metrics()
         conn().execute(
             """INSERT INTO scan_views(scan_id, kind, angle, photo, mask, overlay, img_w, img_h, bbox, area_px,
-                   roi, warnings, metrics, created_at) VALUES(?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)""",
+                   roi, warnings, metrics, shot_at, created_at) VALUES(?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)""",
             (sid, kind, angle, names["photo"], names["mask"], names["overlay"], m["img_w"], m["img_h"],
              json.dumps(m["bbox"]), m["area_px"], json.dumps(roi) if roi else None,
-             json.dumps(m["warnings"], ensure_ascii=False), json.dumps(m, ensure_ascii=False), ctx.now_iso()))
+             json.dumps(m["warnings"], ensure_ascii=False), json.dumps(m, ensure_ascii=False), shot_at, ctx.now_iso()))
         if scan["status"] == "done":
             conn().execute("UPDATE scans SET status = 'draft' WHERE id = ?", (sid,))  # 다시 계산 필요
+        sync_photo_time(sid)
         conn().commit()
         return jsonify(scan_json(get_scan(sid))), 201
 
@@ -245,6 +281,7 @@ def register(app, ctx):
             raise ApiError("사진을 찾을 수 없어요.", 404)
         ctx.remove_files(v["photo"], v["mask"], v["overlay"])
         conn().execute("DELETE FROM scan_views WHERE id = ?", (vid,))
+        sync_photo_time(sid)
         conn().commit()
         return jsonify(scan_json(get_scan(sid)))
 
@@ -305,19 +342,19 @@ def register(app, ctx):
 
     @app.patch("/api/scans/<int:sid>")
     def update_scan(sid):
-        get_scan(sid)
+        """메모·측정 날짜 수정. taken_at="auto" 면 직접 정한 날짜를 풀고 사진 촬영 시각으로 되돌려요."""
+        scan = get_scan(sid)
         body = request.get_json(silent=True) or {}
-        fields = {}
         if "note" in body:
-            fields["note"] = ctx.text(body["note"], 300, "메모")
-        if "taken_at" in body:
+            conn().execute("UPDATE scans SET note = ? WHERE id = ?", (ctx.text(body["note"], 300, "메모"), sid))
+        if body.get("taken_at") == "auto":
+            conn().execute("UPDATE scans SET time_source = NULL WHERE id = ? AND time_source = 'manual'", (sid,))
+            sync_photo_time(sid)
+        elif "taken_at" in body:
             t = ctx.parse_dt(body["taken_at"])
             if t:
-                fields["taken_at"] = t
-        if fields:
-            sets = ", ".join(f"{k} = ?" for k in fields)
-            conn().execute(f"UPDATE scans SET {sets} WHERE id = ?", (*fields.values(), sid))
-            conn().commit()
+                set_scan_time(scan, t, "manual")
+        conn().commit()
         return jsonify(scan_json(get_scan(sid)))
 
     @app.delete("/api/scans/<int:sid>")

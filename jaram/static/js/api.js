@@ -102,13 +102,17 @@ export const api = {
   // 3D 측정
   createScan: (plantId, body = {}) => request('POST', `/api/plants/${plantId}/scans`, body),
   scan: (id) => request('GET', `/api/scans/${id}`),
-  uploadScanView: (id, blob, kind, angle) => {
+  // takenAt: 사진의 촬영 시각(EXIF). 있으면 3D 측정 날짜에 자동으로 반영돼요.
+  uploadScanView: (id, blob, kind, angle, takenAt) => {
     const fd = new FormData();
     fd.append('photo', blob, 'view.jpg');
     fd.append('kind', kind);
     if (angle !== null && angle !== undefined) fd.append('angle', String(angle));
+    if (takenAt) fd.append('taken_at', takenAt);
     return request('POST', `/api/scans/${id}/views`, fd, { form: true, timeout: LONG_TIMEOUT });
   },
+  // body.taken_at: 'YYYY-MM-DDTHH:MM' 또는 'auto'(사진 촬영 시각으로 되돌리기)
+  updateScan: (id, body) => request('PATCH', `/api/scans/${id}`, body),
   updateScanView: (id, viewId, body) => request('PATCH', `/api/scans/${id}/views/${viewId}`, body, { timeout: LONG_TIMEOUT }),
   deleteScanView: (id, viewId) => request('DELETE', `/api/scans/${id}/views/${viewId}`),
   computeScan: (id) => request('POST', `/api/scans/${id}/compute`, undefined, { timeout: LONG_TIMEOUT }),

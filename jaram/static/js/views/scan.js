@@ -1,8 +1,10 @@
 // 3D 측정: 식물 둘레를 돌며 0°·90°·180°·270° (+ 위) 사진을 찍고 3D 영역을 계산합니다.
 
 import { api } from '../api.js';
-import { h, icons, topbar, toast, sheet, skeleton, confirmSheet, friendlyError, withBusy, progressSheet } from '../ui.js';
-import { prepareImage } from '../image.js';
+import {
+  h, icons, topbar, toast, sheet, skeleton, confirmSheet, friendlyError, withBusy, progressSheet, field, toLocalInput, dateTime,
+} from '../ui.js';
+import { prepareImage, readExifDate } from '../image.js';
 import { photoInfos, releaseInfos, dropZone, scanAssignSheet } from '../bulk.js';
 import { openCamera, canUseLiveCamera } from '../camera.js';
 import { roiEditor } from './roi.js';
@@ -15,6 +17,48 @@ export const SCAN_STEPS = [
   { key: 'top', kind: 'top', angle: null, title: '위 (선택)', short: '위', hint: '정면(0°) 쪽이 사진 아래에 오게, 바로 위에서 내려다보며 찍어요.', level: 'flat', optional: true },
 ];
 export const viewKey = (v) => (v.kind === 'top' ? 'top' : `a${Math.round(v.angle)}`);
+
+/** 측정 날짜를 어떻게 정했는지 */
+export const timeSourceLabel = (s) => (s.time_source === 'photo' ? '사진 촬영 시각'
+  : s.time_source === 'manual' ? '직접 정한 날짜' : '측정을 시작한 시각');
+
+/** 측정 날짜 바꾸기 시트. 저장하면 바뀐 3D 측정을, 닫으면 null 을 돌려줘요. */
+export function scanDateSheet(scan) {
+  return new Promise((resolve) => {
+    let result = null;
+    sheet((close) => {
+      const input = h('input', { class: 'input', type: 'datetime-local', name: 'taken_at', value: toLocalInput(scan.taken_at), required: true });
+      const apply = (btn, body, msg) => withBusy(btn, async () => {
+        result = await api.updateScan(scan.id, body);
+        toast(msg);
+        await close();
+      });
+      const saveBtn = h('button', { class: 'btn btn-primary', type: 'submit' }, '저장하기');
+      const photo = scan.photo_taken_at;
+      const autoBtn = photo && (scan.time_source === 'manual' || photo !== scan.taken_at)
+        ? h('button', {
+          class: 'list-item', type: 'button',
+          onclick: (e) => apply(e.currentTarget, { taken_at: 'auto' }, '사진 촬영 시각으로 맞췄어요'),
+        }, h('div', { class: 'list-icon', html: icons.image }),
+        h('div', { class: 'grow' }, h('div', { class: 'title' }, '사진 촬영 시각으로 맞추기'), h('div', { class: 'meta' }, dateTime(photo))))
+        : null;
+      return h('form', {
+        onsubmit: (e) => {
+          e.preventDefault();
+          if (!input.value) { toast('날짜와 시각을 넣어 주세요', { error: true }); return; }
+          apply(saveBtn, { taken_at: input.value }, '측정 날짜를 바꿨어요');
+        },
+      },
+      h('h2', { class: 'sheet-title' }, '측정 날짜 바꾸기'),
+      h('p', { class: 'sheet-desc' }, scan.status === 'done'
+        ? '부피 변화와 생장률이 바뀐 날짜로 다시 계산돼요. 0° 사진으로 만든 일반 사진 기록의 날짜도 함께 바뀌어요.'
+        : '미리 찍어 둔 사진을 올리면 사진의 촬영 시각이 자동으로 들어가요. 틀리면 여기서 바꿔 주세요.'),
+      field('측정 날짜·시각', input),
+      autoBtn ? h('div', { class: 'list', style: { margin: '12px -20px 0', background: 'transparent' } }, autoBtn) : null,
+      h('div', { class: 'actions' }, saveBtn));
+    }, { onClose: () => resolve(result) });
+  });
+}
 
 /** 위에서 본 촬영 위치 그림 (찍은 곳은 초록, 지금 찍을 곳은 테두리) */
 function diagram(done, current) {
@@ -65,14 +109,22 @@ export async function scanView({ id }) {
   };
   const canCompute = () => { const v = viewsByKey(); return !!(v.a0 && (v.a90 || v.a270)); };
 
+  /** 사진의 촬영 시각이 측정 날짜로 들어갔으면 알려 줘요 */
+  const dateNote = (before) => (scan.taken_at !== before && scan.time_source === 'photo'
+    ? ` · 측정 날짜를 사진 촬영 시각(${dateTime(scan.taken_at)})으로 맞췄어요` : '');
+
   async function upload(step, fileOrBlob) {
     if (busyKey) { toast('앞의 사진을 분석하고 있어요. 잠시만 기다려 주세요'); return false; }
     busyKey = step.key;
     render();
     try {
-      const blob = fileOrBlob instanceof File ? await prepareImage(fileOrBlob) : fileOrBlob;
-      scan = await api.uploadScanView(scan.id, blob, step.kind, step.angle);
-      toast(`${step.short} 사진에서 식물을 찾았어요`);
+      const isFile = fileOrBlob instanceof File;
+      // 앨범·카메라 앱 사진은 촬영 시각(EXIF)을 함께 보내요. 실시간 카메라 사진은 지금 찍은 것이라 없어요.
+      const takenAt = isFile ? await readExifDate(fileOrBlob) : null;
+      const blob = isFile ? await prepareImage(fileOrBlob) : fileOrBlob;
+      const before = scan.taken_at;
+      scan = await api.uploadScanView(scan.id, blob, step.kind, step.angle, takenAt);
+      toast(`${step.short} 사진에서 식물을 찾았어요${dateNote(before)}`);
       return true;
     } catch (err) {
       toast(friendlyError(err), { error: true });
@@ -119,11 +171,12 @@ export async function scanView({ id }) {
       const prog = progressSheet('사진을 올리고 있어요', `0/${picks.length}장 · 화면을 닫지 말고 기다려 주세요`);
       const failed = [];
       let done = 0;
+      const before = scan.taken_at;
       for (const { info, key } of picks) {
         const step = SCAN_STEPS.find((st) => st.key === key);
         try {
           const blob = await prepareImage(info.file);
-          scan = await api.uploadScanView(scan.id, blob, step.kind, step.angle);
+          scan = await api.uploadScanView(scan.id, blob, step.kind, step.angle, info.exif);
           done += 1;
         } catch (err) {
           failed.push(`${step.short} (${info.name}): ${friendlyError(err)}`);
@@ -133,7 +186,7 @@ export async function scanView({ id }) {
       prog.close();
       busyKey = null;
       render();
-      if (!failed.length) toast(`${done}장을 올렸어요`);
+      if (!failed.length) toast(`${done}장을 올렸어요${dateNote(before)}`);
       else {
         sheet((close) => [
           h('h2', { class: 'sheet-title' }, `${done}장을 올렸어요 · ${failed.length}장은 올리지 못했어요`),
@@ -251,6 +304,12 @@ export async function scanView({ id }) {
       }, '다시 분석'))]);
   }
 
+  async function editDate() {
+    if (busyKey || computing) return;
+    const updated = await scanDateSheet(scan);
+    if (updated) { scan = updated; render(); }
+  }
+
   async function compute() {
     if (computing) return;
     computing = true;
@@ -298,6 +357,13 @@ export async function scanView({ id }) {
           h('h3', { class: 'card-title' }, '미리 찍어 둔 사진 올리기'),
           h('p', { class: 'card-sub', style: { margin: '2px 0 0' } }, '여러 장을 한꺼번에 고르거나 이 화면에 끌어다 놓으면, 파일 이름(측·항공 등)과 촬영 시각으로 방향을 정해 줘요.')),
         h('button', { class: 'btn btn-soft btn-sm', type: 'button', disabled: !!busyKey || computing, onclick: () => bulkInput.click() }, '사진 고르기')),
+      h('div', { class: 'list', style: { marginTop: '12px' } },
+        h('button', { class: 'list-item', type: 'button', disabled: !!busyKey || computing, onclick: editDate },
+          h('div', { class: 'list-icon', html: icons.calendar }),
+          h('div', { class: 'grow' },
+            h('div', { class: 'title' }, `측정 날짜 · ${dateTime(scan.taken_at)}`),
+            h('div', { class: 'meta' }, `${timeSourceLabel(scan)} · 눌러서 바꿀 수 있어요`)),
+          h('span', { class: 'chev', html: icons.chevron, style: { display: 'contents' } }))),
       h('div', { class: 'list scan-steps', style: { marginTop: '12px' } }, SCAN_STEPS.map(stepRow)),
       h('p', { class: 'caption', style: { margin: '12px 4px 0' } },
         sides < 4 ? `측면 ${sides}/4장 · 4장을 모두 찍으면 더 정확해요. 최소 0°와 90°(또는 270°)가 필요해요.` : '측면 4장을 모두 찍었어요. 위 사진은 선택이에요.'),

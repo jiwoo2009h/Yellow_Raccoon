@@ -81,6 +81,7 @@ CREATE TABLE IF NOT EXISTS scans (
     warnings       TEXT,
     detail         TEXT,
     note           TEXT,
+    time_source    TEXT,
     created_at     TEXT NOT NULL
 );
 
@@ -99,6 +100,7 @@ CREATE TABLE IF NOT EXISTS scan_views (
     roi        TEXT,
     warnings   TEXT,
     metrics    TEXT,
+    shot_at    TEXT,
     created_at TEXT NOT NULL
 );
 
@@ -146,6 +148,8 @@ MIGRATIONS = [
     ("plants", "owner_id", "INTEGER"),  # 식물 주인 (계정 모드). 계정 도입 전 식물은 비어 있다가 첫 가입자에게 가요.
     ("scan_views", "metrics", "TEXT"),
     ("measurements", "color", "TEXT"),  # 잎 색 지표 JSON (vision.leaf_color). 예전 기록은 '다시 분석'하면 채워져요.
+    ("scan_views", "shot_at", "TEXT"),  # 사진의 촬영 시각 (EXIF). 미리 찍어 둔 사진만 있어요.
+    ("scans", "time_source", "TEXT"),   # 측정 날짜를 정한 방법: 'photo'(사진 촬영 시각) · 'manual'(직접) · 비어 있음(측정 시작 시각)
 ]
 
 

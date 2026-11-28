@@ -7,10 +7,12 @@ def make_plant(client):
     return client.post("/api/plants", json={"name": "바질 1", "code": "B1", "species": "basil"}).get_json()["id"]
 
 
-def upload(client, sid, img, kind="side", angle=None):
+def upload(client, sid, img, kind="side", angle=None, taken_at=None):
     data = {"kind": kind, "photo": (io.BytesIO(jpeg_bytes(img)), "v.jpg")}
     if angle is not None:
         data["angle"] = str(angle)
+    if taken_at:
+        data["taken_at"] = taken_at
     return client.post(f"/api/scans/{sid}/views", data=data, content_type="multipart/form-data")
 
 
@@ -131,13 +133,72 @@ def test_recent_scans_drive_recommendation(client):
     assert any("3D 부피 생장률" in reason for rec in plant["recs"] for reason in rec["reasons"])
 
 
-def test_volume_threshold_validation(client):
+def test_volume_thresholds_are_locked(client):
     th = client.get("/api/settings").get_json()["thresholds"]
-    th["species"]["basil"]["volume_slowdown_ratio"] = 120
+    base = th["species"]["basil"]["volume_slowdown_ratio"]
+    th["species"]["basil"]["volume_slowdown_ratio"] = 40 if base != 40 else 45
     r = client.put("/api/settings", json={"thresholds": th}, headers={"X-Requested-With": "jaram"})
-    assert r.status_code == 400
-    th["species"]["basil"]["volume_slowdown_ratio"] = 40
-    th["general"]["scan_max_age_days"] = 500
-    saved = client.put("/api/settings", json={"thresholds": th}, headers={"X-Requested-With": "jaram"}).get_json()
-    assert saved["thresholds"]["species"]["basil"]["volume_slowdown_ratio"] == 40
-    assert saved["thresholds"]["general"]["scan_max_age_days"] == 60
+    assert r.status_code == 403  # 3D 생장 판단 기준은 개발자만 바꿔요 (thresholds.py)
+    th["species"]["basil"]["volume_slowdown_ratio"] = base
+    th["general"]["scan_max_age_days"] = 30
+    r = client.put("/api/settings", json={"thresholds": th}, headers={"X-Requested-With": "jaram"})
+    assert r.status_code == 403
+    saved = client.get("/api/settings").get_json()["thresholds"]
+    assert saved["species"]["basil"]["volume_slowdown_ratio"] == base
+
+
+def test_photo_time_becomes_scan_date(client):
+    """미리 찍어 둔 사진의 촬영 시각(EXIF)이 측정 날짜로 들어가요 (0° 사진 우선)."""
+    pid = make_plant(client)
+    parts = plant_model(0.4, "basil", seed=3)
+    sid = client.post(f"/api/plants/{pid}/scans", json={}).get_json()["id"]
+    body = upload(client, sid, render_plant_view(parts, "basil", 90), angle=90, taken_at="2026-10-05T10:02:00").get_json()
+    assert body["taken_at"].startswith("2026-10-05T10:02") and body["time_source"] == "photo"
+    body = upload(client, sid, render_plant_view(parts, "basil", 0, ruler=True), angle=0,
+                  taken_at="2026-10-05T10:01:00").get_json()
+    assert body["taken_at"].startswith("2026-10-05T10:01"), "0° 사진 시각이 우선"
+    assert body["photo_taken_at"].startswith("2026-10-05T10:01")
+    assert next(v for v in body["views"] if v["angle"] == 0)["shot_at"].startswith("2026-10-05T10:01")
+    done = client.post(f"/api/scans/{sid}/compute").get_json()
+    assert done["taken_at"].startswith("2026-10-05T10:01")
+    plant = client.get(f"/api/plants/{pid}").get_json()
+    assert plant["measurements"][0]["taken_at"].startswith("2026-10-05T10:01"), "일반 기록도 사진 날짜로"
+
+
+def test_live_photos_keep_start_time_and_removing_exif_photo_resets(client):
+    pid = make_plant(client)
+    parts = plant_model(0.4, "basil", seed=3)
+    sid = client.post(f"/api/plants/{pid}/scans", json={}).get_json()["id"]
+    start = client.get(f"/api/scans/{sid}").get_json()["taken_at"]
+    body = upload(client, sid, render_plant_view(parts, "basil", 0, ruler=True), angle=0).get_json()
+    assert body["taken_at"] == start and body["time_source"] is None
+    body = upload(client, sid, render_plant_view(parts, "basil", 90), angle=90, taken_at="2026-10-05T10:02").get_json()
+    assert body["taken_at"].startswith("2026-10-05T10:02")
+    v90 = next(v for v in body["views"] if v["angle"] == 90)
+    body = client.delete(f"/api/scans/{sid}/views/{v90['id']}").get_json()
+    assert not body["taken_at"].startswith("2026-10-05") and body["time_source"] is None
+
+
+def test_edit_scan_date_moves_linked_measurement_and_auto_restores(client):
+    pid = make_plant(client)
+    parts = plant_model(0.4, "basil", seed=3)
+    sid = client.post(f"/api/plants/{pid}/scans", json={}).get_json()["id"]
+    upload(client, sid, render_plant_view(parts, "basil", 0, ruler=True), angle=0, taken_at="2026-10-05T10:01")
+    upload(client, sid, render_plant_view(parts, "basil", 90), angle=90, taken_at="2026-10-05T10:02")
+    done = client.post(f"/api/scans/{sid}/compute").get_json()
+    mid = done["measurement_id"]
+    client.patch(f"/api/measurements/{mid}", json={"env": {"temp": 22}})
+    body = client.patch(f"/api/scans/{sid}", json={"taken_at": "2026-10-03T08:30"}).get_json()
+    assert body["taken_at"].startswith("2026-10-03T08:30") and body["time_source"] == "manual"
+    m = client.get(f"/api/measurements/{mid}").get_json()["measurement"]
+    assert m["taken_at"].startswith("2026-10-03T08:30")
+    plant = client.get(f"/api/plants/{pid}").get_json()
+    assert plant["scans"][0]["taken_at"].startswith("2026-10-03T08:30")
+    assert plant["env_logs"] and all(e["at"].startswith("2026-10-03T08:30") for e in plant["env_logs"])
+    # 직접 정한 날짜는 사진을 바꿔 올려도 그대로
+    body = upload(client, sid, render_plant_view(parts, "basil", 180), angle=180, taken_at="2026-10-09T09:00").get_json()
+    assert body["taken_at"].startswith("2026-10-03T08:30")
+    # 사진 촬영 시각으로 되돌리기
+    body = client.patch(f"/api/scans/{sid}", json={"taken_at": "auto"}).get_json()
+    assert body["taken_at"].startswith("2026-10-05T10:01") and body["time_source"] == "photo"
+    assert client.patch(f"/api/scans/{sid}", json={"taken_at": "어제"}).status_code == 400

@@ -1,9 +1,9 @@
 // 3D 측정 결과: 3D 미리보기 · 부피 · 높이/폭/깊이 · 지난 측정 대비 부피 변화
 
 import { api } from '../api.js';
-import { h, icons, topbar, fmt, signed, dateLong, daysText, skeleton, toast, confirmSheet, withBusy } from '../ui.js';
+import { h, icons, topbar, fmt, signed, dateTime, daysText, skeleton, toast, confirmSheet, withBusy } from '../ui.js';
 import { lazyViewer } from '../viewer3d.js';
-import { SCAN_STEPS, viewKey } from './scan.js';
+import { SCAN_STEPS, viewKey, scanDateSheet, timeSourceLabel } from './scan.js';
 
 export const volumeUnit = (unit) => (unit === 'cm' ? 'cm³' : 'px³');
 
@@ -26,6 +26,15 @@ export async function scanResultView({ id }) {
       toast('3D 측정을 지웠어요');
       if (screen.isConnected) location.replace(`#/plant/${s.plant_id}`);
     });
+  };
+
+  // 측정 날짜를 바꾸면 부피 변화·생장률이 다시 계산되므로 화면을 새로 그려요
+  const editDate = async () => {
+    const updated = await scanDateSheet(s);
+    if (updated && screen.isConnected) {
+      screen.replaceChildren();
+      await scanResultView({ id: s.id });
+    }
   };
 
   const top = topbar({
@@ -72,7 +81,10 @@ export async function scanResultView({ id }) {
         s.method_label ? h('span', { class: 'tag' }, s.method_label) : null)),
     h('div', { class: 'split-side' },
     h('section', { class: 'card' },
-      h('p', { class: 'caption', style: { margin: '0 0 4px' } }, dateLong(s.taken_at)),
+      h('div', { style: { display: 'flex', alignItems: 'center', gap: '4px', margin: '-10px -6px 0 0' } },
+        h('span', { class: 'caption', style: { margin: 0, flex: '1', minWidth: 0 } }, `${dateTime(s.taken_at)} · ${timeSourceLabel(s)}`),
+        h('button', { class: 'btn btn-text', type: 'button', onclick: editDate },
+          h('span', { html: icons.calendar, style: { display: 'contents' } }), '날짜 바꾸기')),
       h('div', { class: 'big-volume' }, fmt(s.volume, cm ? 1 : 0), h('small', null, volumeUnit(unit))),
       h('p', { class: 'status-body', style: { marginTop: '4px' } }, headline),
       d && d.volume_pct_per_day !== null && d.volume_pct_per_day !== undefined

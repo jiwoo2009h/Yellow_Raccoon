@@ -61,6 +61,7 @@ export const icons = {
   rotate: P('<path d="M20 11a8 8 0 1 0-2.3 5.7"/><path d="M20 4v7h-7"/>'),
   swap: P('<path d="m9 7-4 5 4 5"/><path d="m15 7 4 5-4 5"/>'),
   trash: P('<path d="M5 7h14M10 7V5h4v2M7 7l1 12h8l1-12"/>'),
+  calendar: P('<rect x="4" y="5.5" width="16" height="14.5" rx="2"/><path d="M4 10h16M8.5 3.5v4M15.5 3.5v4"/>'),
   info: P('<circle cx="12" cy="12" r="9"/><path d="M12 11v5M12 8h.01"/>'),
   warn: P('<path d="M12 4 2.5 20h19z"/><path d="M12 10v4.5M12 17.5h.01"/>'),
   check: P('<path d="m5 12.5 4.5 4.5L19 7.5"/>'),

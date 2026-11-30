@@ -197,6 +197,7 @@ jaram/
 │   └── js/           화면(views), 차트, 카메라, API
 ├── design/figma/     Figma 플러그인: 앱 화면을 오토레이아웃 디자인으로 만들기 (README 참고)
 ├── tests/            pytest 테스트
+├── experiments/      보고서 세부실험 코드 (합성 도형 3D 부피 반복 시험 등, README 참고)
 └── data/             ← 실행하면 생김: jaram.db + uploads/(사진). 깃에 올라가지 않으니 따로 백업하세요.
 ```
 
